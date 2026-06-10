@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"sync"
+	"time"
+
 	"restaurant-queue/internal/call"
 	"restaurant-queue/internal/queue"
 	"restaurant-queue/internal/reservation"
@@ -20,6 +23,8 @@ type Handler struct {
 	StatsManager       *stats.Manager
 	SMSNotifier        sms.Notifier
 	Hub                *ws.Hub
+	seatedTickets      map[string]*time.Timer
+	seatedMu           sync.Mutex
 }
 
 func NewHandler(
@@ -41,10 +46,12 @@ func NewHandler(
 		StatsManager:       statsMgr,
 		SMSNotifier:        smsNotifier,
 		Hub:                hub,
+		seatedTickets:      make(map[string]*time.Timer),
 	}
 
 	callMgr.SetOnCall(h.onTicketCalled)
 	callMgr.SetOnExpire(h.onTicketExpired)
+	callMgr.SetOnSeated(h.onTicketSeated)
 
 	return h
 }

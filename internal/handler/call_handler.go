@@ -55,17 +55,17 @@ func (h *Handler) ConfirmSeat(c *gin.Context) {
 	id := c.Param("id")
 	operator := middleware.GetUserID(c)
 
-	if err := h.CallManager.ConfirmSeat(id, operator); err != nil {
+	t, err := h.CallManager.ConfirmSeat(id, operator)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	t, _ := h.TicketManager.GetTicket(id)
-	if t != nil {
-		h.onTicketSeated(t)
-	}
-
-	c.JSON(http.StatusOK, gin.H{"status": "seated"})
+	isManager := middleware.IsManager(c)
+	c.JSON(http.StatusOK, gin.H{
+		"status": "seated",
+		"ticket": t.Snapshot(isManager),
+	})
 }
 
 func (h *Handler) CompleteTicket(c *gin.Context) {
@@ -76,6 +76,8 @@ func (h *Handler) CompleteTicket(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+
+	h.cancelOrderRemind(id)
 
 	t, _ := h.TicketManager.GetTicket(id)
 	if t != nil && t.TableID != "" {

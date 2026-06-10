@@ -57,6 +57,7 @@ func SetupRouter(h *Handler) *gin.Engine {
 		{
 			reservations.POST("", h.CreateReservation)
 			reservations.GET("", h.ListReservations)
+			reservations.GET("/phone", h.FindReservationsByPhone)
 			reservations.GET("/:id", h.GetReservation)
 			reservations.POST("/checkin", h.CheckInReservation)
 			reservations.POST("/:id/cancel", h.CancelReservation)

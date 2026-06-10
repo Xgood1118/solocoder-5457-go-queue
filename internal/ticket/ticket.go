@@ -39,6 +39,7 @@ type Ticket struct {
 	IsVIP          bool
 	VIPSkip        bool
 	TableID        string
+	TableSize      table.TableSize
 	Status         TicketStatus
 	CallCount      int
 	LastCalledAt   time.Time
@@ -158,7 +159,7 @@ func (m *Manager) GetTicketsByStatus(status TicketStatus) []*Ticket {
 	return tickets
 }
 
-func (m *Manager) MarkAsCalled(ticketID, tableID, operator string) error {
+func (m *Manager) MarkAsCalled(ticketID, tableID string, tableSize table.TableSize, operator string) error {
 	t, ok := m.GetTicket(ticketID)
 	if !ok {
 		return ErrTicketNotFound
@@ -173,6 +174,7 @@ func (m *Manager) MarkAsCalled(ticketID, tableID, operator string) error {
 
 	t.Status = StatusCalled
 	t.TableID = tableID
+	t.TableSize = tableSize
 	t.CallCount++
 	t.LastCalledAt = time.Now()
 	t.History = append(t.History, TicketHistory{
@@ -330,6 +332,7 @@ func (t *Ticket) Snapshot(isManager bool) TicketSnapshot {
 		Type:        t.Type,
 		PartySize:   t.PartySize,
 		RoomType:    t.RoomType,
+		TableSize:   t.TableSize,
 		Status:      t.Status,
 		CallCount:   t.CallCount,
 		CreatedAt:   t.CreatedAt,
@@ -351,6 +354,7 @@ type TicketSnapshot struct {
 	Type        QueueType         `json:"type"`
 	PartySize   int               `json:"partySize"`
 	RoomType    table.RoomType    `json:"roomType,omitempty"`
+	TableSize   table.TableSize   `json:"tableSize,omitempty"`
 	Status      TicketStatus      `json:"status"`
 	CallCount   int               `json:"callCount"`
 	IsVIP       bool              `json:"isVIP,omitempty"`

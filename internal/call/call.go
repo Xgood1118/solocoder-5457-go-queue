@@ -19,14 +19,16 @@ type Manager struct {
 	mu            sync.Mutex
 	onCall        func(t *ticket.Ticket, tbl *table.Table)
 	onExpire      func(t *ticket.Ticket)
+	onSeated      func(t *ticket.Ticket)
 }
 
 type CalledTicket struct {
-	TicketID   string
-	TableID    string
-	CallCount  int
-	LastCallAt time.Time
-	timer      *time.Timer
+	TicketID      string
+	TableID       string
+	CallCount     int
+	LastCallAt    time.Time
+	timer         *time.Timer
+	tableWaitTimer *time.Timer
 }
 
 var (
@@ -54,6 +56,10 @@ func (m *Manager) SetOnCall(fn func(t *ticket.Ticket, tbl *table.Table)) {
 
 func (m *Manager) SetOnExpire(fn func(t *ticket.Ticket)) {
 	m.onExpire = fn
+}
+
+func (m *Manager) SetOnSeated(fn func(t *ticket.Ticket)) {
+	m.onSeated = fn
 }
 
 func (m *Manager) CallNext(queueType ticket.QueueType, operator string) (*ticket.Ticket, *table.Table, error) {
@@ -104,12 +110,14 @@ func (m *Manager) CallNext(queueType ticket.QueueType, operator string) (*ticket
 	m.queueManager.RemoveTicket(queueType, matchedTicket.ID)
 
 	var tableID string
+	var tableSize table.TableSize
 	if targetTable != nil {
 		tableID = targetTable.ID
+		tableSize = targetTable.Size
 		m.tableManager.MarkAsCalled(targetTable.ID, matchedTicket.ID)
 	}
 
-	m.ticketManager.MarkAsCalled(matchedTicket.ID, tableID, operator)
+	m.ticketManager.MarkAsCalled(matchedTicket.ID, tableID, tableSize, operator)
 
 	ct := &CalledTicket{
 		TicketID:   matchedTicket.ID,
@@ -121,6 +129,12 @@ func (m *Manager) CallNext(queueType ticket.QueueType, operator string) (*ticket
 	ct.timer = time.AfterFunc(config.AppConfig.CallConfig.CallInterval, func() {
 		m.handleCallTimeout(matchedTicket.ID)
 	})
+
+	if tableID != "" {
+		ct.tableWaitTimer = time.AfterFunc(config.AppConfig.CallConfig.TableWaitTimeout, func() {
+			m.handleTableWaitTimeout(matchedTicket.ID)
+		})
+	}
 
 	m.calledTickets[matchedTicket.ID] = ct
 
@@ -149,13 +163,24 @@ func (m *Manager) handleCallTimeout(ticketID string) {
 	if t.Status != ticket.StatusCalled {
 		delete(m.calledTickets, ticketID)
 		ct.timer.Stop()
+		if ct.tableWaitTimer != nil {
+			ct.tableWaitTimer.Stop()
+		}
 		m.mu.Unlock()
 		return
 	}
 
 	ct.CallCount++
 	ct.LastCallAt = time.Now()
-	m.ticketManager.MarkAsCalled(ticketID, ct.TableID, "system")
+
+	var tableSize table.TableSize
+	if ct.TableID != "" {
+		if tbl, ok := m.tableManager.GetTable(ct.TableID); ok {
+			tableSize = tbl.Size
+		}
+	}
+
+	m.ticketManager.MarkAsCalled(ticketID, ct.TableID, tableSize, "system")
 
 	if ct.CallCount >= config.AppConfig.CallConfig.MaxCallAttempts {
 		m.expireTicket(ticketID, ct)
@@ -168,6 +193,53 @@ func (m *Manager) handleCallTimeout(ticketID string) {
 	})
 
 	m.mu.Unlock()
+}
+
+func (m *Manager) handleTableWaitTimeout(ticketID string) {
+	m.mu.Lock()
+
+	ct, ok := m.calledTickets[ticketID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+
+	t, _ := m.ticketManager.GetTicket(ticketID)
+	if t == nil {
+		m.mu.Unlock()
+		return
+	}
+
+	if t.Status != ticket.StatusCalled {
+		if ct.timer != nil {
+			ct.timer.Stop()
+		}
+		if ct.tableWaitTimer != nil {
+			ct.tableWaitTimer.Stop()
+		}
+		delete(m.calledTickets, ticketID)
+		m.mu.Unlock()
+		return
+	}
+
+	if ct.timer != nil {
+		ct.timer.Stop()
+	}
+	if ct.tableWaitTimer != nil {
+		ct.tableWaitTimer.Stop()
+	}
+
+	m.ticketManager.MarkAsExpired(ticketID, "system")
+	if ct.TableID != "" {
+		m.tableManager.ReleaseCalledTable(ct.TableID)
+	}
+
+	delete(m.calledTickets, ticketID)
+	m.mu.Unlock()
+
+	if m.onExpire != nil {
+		go m.onExpire(t)
+	}
 }
 
 func (m *Manager) expireTicket(ticketID string, ct *CalledTicket) {
@@ -183,6 +255,9 @@ func (m *Manager) expireTicket(ticketID string, ct *CalledTicket) {
 	}
 
 	ct.timer.Stop()
+	if ct.tableWaitTimer != nil {
+		ct.tableWaitTimer.Stop()
+	}
 	delete(m.calledTickets, ticketID)
 
 	if m.onExpire != nil {
@@ -190,32 +265,41 @@ func (m *Manager) expireTicket(ticketID string, ct *CalledTicket) {
 	}
 }
 
-func (m *Manager) ConfirmSeat(ticketID, operator string) error {
+func (m *Manager) ConfirmSeat(ticketID, operator string) (*ticket.Ticket, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	ct, ok := m.calledTickets[ticketID]
 	if !ok {
-		return errors.New("ticket not found in called list")
+		return nil, errors.New("ticket not found in called list")
 	}
 
 	if ct.timer != nil {
 		ct.timer.Stop()
 	}
+	if ct.tableWaitTimer != nil {
+		ct.tableWaitTimer.Stop()
+	}
 
 	if ct.TableID != "" {
 		if err := m.tableManager.MarkAsSeated(ct.TableID); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	if err := m.ticketManager.MarkAsSeated(ticketID, operator); err != nil {
-		return err
+		return nil, err
 	}
 
 	delete(m.calledTickets, ticketID)
 
-	return nil
+	t, _ := m.ticketManager.GetTicket(ticketID)
+
+	if m.onSeated != nil {
+		go m.onSeated(t)
+	}
+
+	return t, nil
 }
 
 func (m *Manager) CancelTicket(ticketID, operator string) error {
@@ -230,6 +314,9 @@ func (m *Manager) CancelTicket(ticketID, operator string) error {
 	if ct, ok := m.calledTickets[ticketID]; ok {
 		if ct.timer != nil {
 			ct.timer.Stop()
+		}
+		if ct.tableWaitTimer != nil {
+			ct.tableWaitTimer.Stop()
 		}
 		if ct.TableID != "" {
 			m.tableManager.ReleaseCalledTable(ct.TableID)
